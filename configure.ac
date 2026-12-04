@@ -3,13 +3,11 @@
 
 AC_PREREQ(2.59)
 AC_INIT([ChaNGa], [3.5], [changa-users@u.washington.edu])
-AC_DEFINE_UNQUOTED([NBODY_PACKAGE_VERSION], [$PACKAGE_VERSION])
+AC_DEFINE([NBODY_PACKAGE_VERSION], [3.5], [ChaNGa package version])
 AC_CONFIG_SRCDIR([Reductions.h])
 
-# Remove files produced by a previous configure run so a regenerated
-# configuration never mixes with stale settings. The list mirrors dist-clean
-# in Makefile.in; config.h.in and configure itself are sources and are kept.
-rm -f config.status config.log config.cache config.h Makefile cuda.mk ChaNGa charmrun
+# Remove the cache from a previous configure run so stale settings never carry over.
+rm -f config.cache config.log
 
 # Save the user-provided flags
 # NOTE: This must be done _before_ the Charm scripts are imported
@@ -106,9 +104,7 @@ fi
 # Compiler-specific options
 m4_include([compiler.ac])
 
-# Language standard. C++17 is needed for native std::experimental::simd. If the
-# compiler lacks it, the build uses C++11 (the pristine fork's standard) and auto
-# falls back to a legacy-* mode.
+# Language standard. C++17 is required for native std::experimental::simd.
 AC_LANG_PUSH([C++])
 AC_MSG_CHECKING([whether $CXX supports -std=c++17])
 ac_saved_cxxflags="$CXXFLAGS"
@@ -124,9 +120,8 @@ AC_LANG_POP([C++])
 if test x$have_cxx17 = xyes; then cxx_std=c++17; else cxx_std=c++11; fi
 AC_SUBST([CXX_STD],[$cxx_std])
 
-# Probe the std::experimental::simd header (Parallelism TS v2). Not fatal here:
-# auto uses the result to choose native or the legacy fallback, and explicit
-# native-family modes check it below. The legacy-* modes do not need it.
+# Probe the std::experimental::simd header (Parallelism TS v2). Explicit modes and
+# auto both need it, so a missing header stops configure below.
 AC_LANG_PUSH([C++])
 AC_MSG_CHECKING([for <experimental/simd>])
 ac_saved_cxxflags="$CXXFLAGS"
@@ -175,55 +170,73 @@ AC_DEFUN([ARG_ENABLE],
 	AC_SUBST([$3])
 ])
 
-# Select target CPU architecture (this determines SIMD type)
-# --- Deprecated flags ---
-# Used only when --enable-arch is not given (arch is still auto).
-ARG_ENABLE([sse2], [DEPRECATED. Use --enable-arch=sse2], [flag_sse_deprecated], [sse2], [no])
-ARG_ENABLE([avx], [DEPRECATED. Use --enable-arch=avx], [flag_avx_deprecated], [avx], [no])
-# -----------------------
-AC_ARG_ENABLE([arch], [AS_HELP_STRING([--enable-arch=MODE], [SIMD mode: auto (default: native when the compiler has C++17 std::experimental::simd, else legacy-avx or legacy-sse2 by host ISA), native (widest the host supports via -march=native), avx512 (16/8 lanes), avx (8/4), sse2 (4/2), neon (ARM NEON, 128-bit: 4/2 lanes on AArch64, 4/0 on ARMv7 where double SIMD is absent), legacy-avx / legacy-sse2 (pristine fork Charm intrinsics path, x86 only)])],
+# Select target CPU architecture (this determines the native SIMD vector width)
+AC_ARG_ENABLE([arch], [AS_HELP_STRING([--enable-arch=MODE], [SIMD mode: auto (default: native on x86, neon on ARM), native (x86 only: widest the host supports via -march=native), avx512 (16/8 lanes), avx (8/4), sse2 (4/2), neon (ARM NEON, 128-bit: 4/2 lanes on AArch64, 4/0 on ARMv7 where double SIMD is absent)])],
 			  [arch=$enableval], [arch=auto])
-if test x$arch = xauto -a x$flag_sse_deprecated != x; then arch=legacy-sse2; fi
-if test x$arch = xauto -a x$flag_avx_deprecated != x; then arch=legacy-avx; fi
-# auto: the default. If the compiler provides C++17 std::experimental::simd (and
-# the host has a SIMD target), use native: the widest vectors -march=native gives
-# (AVX-512, AVX, SSE2, or ARM NEON). If it does not, fall back to the legacy mode
-# that matches the host ISA: legacy-avx for AVX, legacy-sse2 for SSE2. A host with
-# neither has no usable SIMD path, so configure stops. Float is never chosen
-# automatically; use --enable-float for it.
-if test x$arch = xauto; then
-	if test x$have_stdx_simd = xyes; then
-		arch=native
-	else
-		AC_LANG_PUSH([C++])
-		ac_save_CXXFLAGS=$CXXFLAGS
-		CXXFLAGS="$CXXFLAGS -march=native"
-		AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [[
-#if !defined(__AVX__)
-#error no AVX on this host
-#endif
-]])], [arch=legacy-avx], [arch=])
-		if test x$arch = x; then
-			AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [[
-#if !defined(__x86_64__) && !defined(__i386__)
+AC_ARG_ENABLE([neon], [AS_HELP_STRING([--enable-neon], [same as --enable-arch=neon: require ARM NEON, and stop with an error if the target lacks it. Compatible with --enable-arch=auto.])],
+			  [if test x$enableval = xyes; then
+				if test -n "$enable_arch" && test x$enable_arch != xneon && test x$enable_arch != xauto; then
+					AC_MSG_ERROR([--enable-neon conflicts with --enable-arch=$enable_arch])
+				fi
+				arch=neon
+			  fi])
+# Target family from the compiler's view of the target, so cross builds pick correctly.
+AC_LANG_PUSH([C++])
+AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [[
+#if !(defined(__x86_64__) || defined(__i386__))
 #error not x86
 #endif
-]])], [arch=legacy-sse2], [arch=])
-		fi
-		if test x$arch = x; then
-			AC_MSG_ERROR([no usable SIMD path: the compiler lacks C++17 <experimental/simd> and the host has neither AVX nor SSE2 for the legacy fallback. Use a compiler with C++17 std::experimental::simd (GCC 11+ with libstdc++).])
-		fi
-		CXXFLAGS=$ac_save_CXXFLAGS
-		AC_LANG_POP([C++])
+]])], [target_x86=yes], [target_x86=no])
+AC_LANG_POP([C++])
+
+# auto: ARM NEON when the target has it. Otherwise the widest x86 AVX the host supports:
+# AVX-512F/DQ, then AVX. SSE2 is never chosen automatically, and a host with none of
+# these stops configure with a message. Float is never chosen automatically; use
+# --enable-float for it.
+if test x$arch = xauto; then
+	if test x$have_stdx_simd = xno; then
+		AC_MSG_ERROR([no usable SIMD path: the compiler lacks C++17 <experimental/simd>. Use a compiler with C++17 std::experimental::simd (GCC 11+ with libstdc++).])
 	fi
+	AC_LANG_PUSH([C++])
+	ac_save_CXXFLAGS=$CXXFLAGS
+	if test x$target_x86 = xno; then
+		AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [[
+#if !defined(__ARM_NEON)
+#error no ARM NEON on this target
+#endif
+]])], [auto_isa=neon], [auto_isa=none])
+	else
+		# -march=native reflects the host CPU, as in the explicit x86 modes below.
+		CXXFLAGS="$CXXFLAGS -march=native"
+		AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [[
+#if !(defined(__AVX512F__) && defined(__AVX512DQ__))
+#error host lacks AVX-512F/DQ
+#endif
+]])], [auto_isa=avx512], [auto_isa=none])
+		if test x$auto_isa = xnone; then
+			AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [[
+#if !defined(__AVX__)
+#error host lacks AVX
+#endif
+]])], [auto_isa=avx], [auto_isa=none])
+		fi
+	fi
+	CXXFLAGS=$ac_save_CXXFLAGS
+	AC_LANG_POP([C++])
+	if test x$auto_isa = xnone; then
+		AC_MSG_ERROR([auto: no supported SIMD path on this target. ChaNGa's SIMD layer needs ARM NEON, or x86 AVX-512F/DQ or AVX. None was found, so configure stops here. Use a machine with one of these, or see SIMD_BUILD.md.])
+	fi
+	arch=$auto_isa
 	AC_MSG_NOTICE([auto: selected SIMD mode is $arch])
 fi
-# Explicit native-family modes need std::experimental::simd; legacy-* modes do not.
+# -march=native and -mprefer-vector-width are x86 flags, so native on a non-x86 target means neon.
+if test x$arch = xnative && test x$target_x86 = xno; then
+	arch=neon
+	AC_MSG_NOTICE([native: non-x86 target, using SIMD mode neon])
+fi
+# All remaining modes use std::experimental::simd.
 if test x$have_stdx_simd = xno; then
-	case $arch in
-		legacy-* ) ;;
-		* ) AC_MSG_ERROR([--enable-arch=$arch requires C++17 <experimental/simd> (GCC >= 11); use a legacy-* mode or a newer compiler]) ;;
-	esac
+	AC_MSG_ERROR([--enable-arch=$arch requires C++17 <experimental/simd> (GCC >= 11)])
 fi
 # neon: the target's own NEON flags. AArch64 has NEON built in, so -march=armv8-a is
 # enough. 32-bit ARM needs ARMv7 NEON enabled explicitly. The probe makes the choice
@@ -253,10 +266,10 @@ fi
 # reflects the host CPU). Without this, a mode the CPU lacks would build and then
 # die with SIGILL at run time. neon is checked by its own probe above.
 case $arch in
-	avx512 | avx | sse2 | native | legacy-avx | legacy-sse2 )
+	avx512 | avx | sse2 | native )
 		case $arch in
 			avx512 ) host_isa='defined(__AVX512F__) && defined(__AVX512DQ__)'; host_name=AVX-512F/DQ ;;
-			avx | legacy-avx ) host_isa='defined(__AVX__)'; host_name=AVX ;;
+			avx ) host_isa='defined(__AVX__)'; host_name=AVX ;;
 			*) host_isa='defined(__SSE2__)'; host_name=SSE2 ;;
 		esac
 		AC_LANG_PUSH([C++])
@@ -278,7 +291,8 @@ case $arch in
 		;;
 esac
 
-#   native  : -march=native, widest vectors the host supports (512-bit preferred).
+#   native  : -march=native, widest vectors the host supports (512-bit preferred). x86 only;
+#             on a non-x86 target it resolves to neon.
 #   avx512  : AVX-512F/DQ, 512-bit vectors: 16 float lanes, 8 double lanes.
 #   avx     : AVX/AVX2 width (256-bit): 8 float lanes, 4 double lanes. AVX-512 disabled.
 #   sse2    : SSE2 width (128-bit): 4 float lanes, 2 double lanes. AVX and FMA disabled.
@@ -286,49 +300,108 @@ esac
 #             32-bit ARMv7: -march=armv7-a -mfpu=neon, 4 float lanes; NEON has no
 #             double-precision SIMD there, so double uses scalar (1-lane) code.
 #             The Charm build must use the same float ABI (hard or soft) as ChaNGa.
-#   legacy-sse2 / legacy-avx : the pristine fork's Charm intrinsics path (defines
-#             CMK_USE_SSE2 / CMK_USE_AVX, so CMK_SSE is set and the fork kernels are
-#             compiled instead of the native std::experimental::simd kernels).
-#             Chosen by auto only when the compiler lacks C++17 std::experimental::simd.
-#             Deprecated --enable-sse2 and --enable-avx map here to keep their original meaning.
 case $arch in
-	sse2    ) FLAG_ARCH=""; TARGET_ARCH="-march=native -mno-avx -ffp-contract=off" ;;
-	avx     ) FLAG_ARCH=""; TARGET_ARCH="-march=native -mno-avx512f -ffp-contract=off" ;;
-	legacy-sse2 ) FLAG_ARCH=-DCMK_USE_SSE2; TARGET_ARCH="-march=native -mno-avx -ffp-contract=off" ;;
-	legacy-avx  ) FLAG_ARCH=-DCMK_USE_AVX;  TARGET_ARCH="-march=native -mno-avx512f -ffp-contract=off" ;;
-	avx512  ) FLAG_ARCH=""; TARGET_ARCH="-march=native -mavx512f -mavx512dq -mprefer-vector-width=512 -ffp-contract=off" ;;
-	native  ) FLAG_ARCH=""; TARGET_ARCH="-march=native -mprefer-vector-width=512 -ffp-contract=off" ;;
-	neon    ) FLAG_ARCH=""; TARGET_ARCH="$neon_flags -ffp-contract=off" ;;
+	sse2    ) TARGET_ARCH="-march=native -mno-avx -ffp-contract=off" ;;
+	avx     ) TARGET_ARCH="-march=native -mno-avx512f -ffp-contract=off" ;;
+	avx512  ) TARGET_ARCH="-march=native -mavx512f -mavx512dq -mprefer-vector-width=512 -ffp-contract=off" ;;
+	native  ) TARGET_ARCH="-march=native -mprefer-vector-width=512 -ffp-contract=off" ;;
+	neon    ) TARGET_ARCH="$neon_flags -ffp-contract=off" ;;
 	*       ) AC_MSG_ERROR([invalid argument for '--enable-arch': $arch]) ;;
 esac
-AC_SUBST([FLAG_ARCH])
 AC_SUBST([TARGET_ARCH])
-# legacy-*: SSEdefs.h silently drops CMK_USE_AVX / CMK_USE_SSE2 when the target
-# lacks the ISA, which would fall back to the native kernels without any sign.
-# Check the explicit choice against its own target flags so configure stops instead.
-case $arch in
-	legacy-avx | legacy-sse2 )
-		AC_LANG_PUSH([C++])
-		ac_save_CXXFLAGS=$CXXFLAGS
-		CXXFLAGS="$CXXFLAGS $TARGET_ARCH"
-		if test x$arch = xlegacy-avx; then
-			AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [[
-#if !defined(__AVX__)
-#error no AVX on this target
-#endif
-]])], [], [AC_MSG_ERROR([--enable-arch=legacy-avx requires an AVX target])])
-		else
-			AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [[
-#if !defined(__SSE2__)
-#error no SSE2 on this target
-#endif
-]])], [], [AC_MSG_ERROR([--enable-arch=legacy-sse2 requires an x86 target with SSE2])])
-		fi
-		CXXFLAGS=$ac_save_CXXFLAGS
-		AC_LANG_POP([C++])
-		AC_MSG_NOTICE([legacy: fork Charm intrinsics kernels selected ($arch)])
-		;;
-esac
+
+# Ask the compiler how many lanes native_simd gives under TARGET_ARCH. AC_COMPUTE_INT
+# compiles only, so the probe also works when cross compiling.
+AC_LANG_PUSH([C++])
+ac_save_CXXFLAGS=$CXXFLAGS
+CXXFLAGS="$CXXFLAGS $TARGET_ARCH -std=c++17"
+AC_COMPUTE_INT([simd_lanes_double], [std::experimental::native_simd<double>::size()],
+	[#include <experimental/simd>], [simd_lanes_double=0])
+AC_COMPUTE_INT([simd_lanes_float], [std::experimental::native_simd<float>::size()],
+	[#include <experimental/simd>], [simd_lanes_float=0])
+CXXFLAGS=$ac_save_CXXFLAGS
+AC_LANG_POP([C++])
+AC_MSG_NOTICE([SIMD width for --enable-arch=$arch: double $simd_lanes_double lanes ($((simd_lanes_double*64)) bits), float $simd_lanes_float lanes ($((simd_lanes_float*32)) bits)])
+
+# SIMD block: how many SIMD vectors one term pass in termBatchSoA covers. The largest
+# allowed block is the biggest power of two whose 10 term arrays fit the budget at the
+# probed width, so wider hardware allows larger blocks. gravity.h checks the same budget
+# at compile time.
+# SIMD block and term-stack budget. termBatchSoA keeps 10 block-sized arrays of SIMD
+# vectors on the stack, and the budget caps that total. The default is 32 KiB (the fixed
+# size of our internal term structure), reduced to the probed L1 data cache where that is
+# smaller. --enable-simd-budget overrides it, within 10 vectors up to the probed L1 size.
+simd_l1d=
+simd_l1d_src=
+for simd_cdir in /sys/devices/system/cpu/cpu0/cache/index*; do
+	if test "$(cat $simd_cdir/level 2>/dev/null)" = 1 && test "$(cat $simd_cdir/type 2>/dev/null)" = Data; then
+		simd_l1d_s=$(cat $simd_cdir/size 2>/dev/null)
+		case $simd_l1d_s in
+			*K) simd_l1d=$(( ${simd_l1d_s%K} * 1024 )); simd_l1d_src=sysfs ;;
+		esac
+	fi
+done
+if test -z "$simd_l1d"; then
+	simd_l1d=$(getconf LEVEL1_DCACHE_SIZE 2>/dev/null)
+	if test -n "$simd_l1d" && test -z "$(echo "$simd_l1d" | tr -d 0-9)" && test $simd_l1d -gt 0; then
+		simd_l1d_src=getconf
+	else
+		simd_l1d=
+	fi
+fi
+if test -z "$simd_l1d"; then
+	simd_l1d=32768
+	simd_l1d_src=fallback
+fi
+SIMD_BLOCK_BUDGET=32768
+if test $simd_l1d -lt $SIMD_BLOCK_BUDGET; then SIMD_BLOCK_BUDGET=$simd_l1d; fi
+AC_ARG_ENABLE([simd-budget], [AS_HELP_STRING([--enable-simd-budget=BYTES], [term-stack budget for termBatchSoA. Default: the smaller of 32 KiB and the probed L1 data cache. Must be at least 10 SIMD vectors and at most the probed L1 data cache.])],
+			  [simd_budget_arg=$enableval], [simd_budget_arg=auto])
+AC_ARG_ENABLE([simd-block], [AS_HELP_STRING([--enable-simd-block=N], [SIMD vectors per term pass: auto (default, 8 or the largest allowed if smaller), or a power of two up to the largest that fits the term-stack budget at the probed width.])],
+			  [simd_block=$enableval], [simd_block=auto])
+if test $simd_lanes_double -lt 1 || test $simd_lanes_float -lt 1; then
+	AC_MSG_ERROR([could not probe the SIMD width for --enable-arch=$arch; the compiler's native_simd::size() failed under TARGET_ARCH])
+fi
+simd_vec_bytes=$(( simd_lanes_double*8 > simd_lanes_float*4 ? simd_lanes_double*8 : simd_lanes_float*4 ))
+if test x$simd_budget_arg = xauto; then :; else
+	simd_budget_ok=no
+	if test -n "$simd_budget_arg" && test -z "$(echo "$simd_budget_arg" | tr -d 0-9)" && test $simd_budget_arg -ge $(( 10 * simd_vec_bytes )) && test $simd_budget_arg -le $simd_l1d; then
+		simd_budget_ok=yes
+	fi
+	if test x$simd_budget_ok = xno; then
+		AC_MSG_ERROR([invalid argument for '--enable-simd-budget': $simd_budget_arg. Use a byte count from $(( 10 * simd_vec_bytes )) (10 vectors of $simd_vec_bytes bytes) up to the probed L1 data cache of $simd_l1d bytes.])
+	fi
+	SIMD_BLOCK_BUDGET=$simd_budget_arg
+fi
+if test $(( 10 * simd_vec_bytes )) -gt $SIMD_BLOCK_BUDGET; then
+	AC_MSG_ERROR([a $simd_vec_bytes-byte SIMD vector does not fit the $SIMD_BLOCK_BUDGET-byte term-stack budget even as a block of 1])
+fi
+# Largest power of two whose 10 term arrays fit the budget at this width.
+simd_block_max=1
+simd_block_list=1
+while test $(( 10 * simd_block_max * 2 * simd_vec_bytes )) -le $SIMD_BLOCK_BUDGET; do
+	simd_block_max=$(( simd_block_max * 2 ))
+	simd_block_list="$simd_block_list, $simd_block_max"
+done
+if test x$simd_block = xauto; then
+	if test $simd_block_max -lt 8; then simd_block=$simd_block_max; else simd_block=8; fi
+fi
+simd_block_ok=no
+if test -z "$(echo "$simd_block" | tr -d 0-9)" && test -n "$simd_block"; then
+	p=1
+	while test $p -le $simd_block_max; do
+		if test $p -eq $simd_block; then simd_block_ok=yes; fi
+		p=$(( p * 2 ))
+	done
+fi
+if test x$simd_block_ok = xno; then
+	AC_MSG_ERROR([invalid argument for '--enable-simd-block': $simd_block. At this width (double $simd_lanes_double, float $simd_lanes_float lanes) the allowed values are auto or one of: $simd_block_list])
+fi
+simd_block_bytes=$(( 10 * simd_block * simd_vec_bytes ))
+SIMD_BLOCK_FLAGS="-DCHANGA_SIMD_BLOCK_MULT=$simd_block -DCHANGA_SIMD_BLOCK_BUDGET=$SIMD_BLOCK_BUDGET"
+AC_SUBST([SIMD_BLOCK_FLAGS])
+AC_MSG_NOTICE([L1 data cache: $simd_l1d bytes (from $simd_l1d_src); term-stack budget: $SIMD_BLOCK_BUDGET bytes])
+AC_MSG_NOTICE([SIMD block: $simd_block vector(s) per term pass, $simd_block_bytes bytes of term stack (budget $SIMD_BLOCK_BUDGET); allowed at this width: $simd_block_list])
 
 # -----------------------------------------------------------------------------
 # ---- Gravity Options --------------------------------------------------------
@@ -566,10 +639,10 @@ AC_C_INLINE
 AC_TYPE_SIZE_T
 AC_CHECK_TYPES([u_int64_t, u_quad_t, int64_t, quad_t, quad])
 
-# Checks for library functions.
-AC_FUNC_MALLOC
-AC_FUNC_REALLOC
-AC_CHECK_FUNCS([floor memset pow sqrt strchr])
+# Checks for library functions. AC_FUNC_MALLOC and AC_FUNC_REALLOC are replaced
+# by AC_CHECK_FUNCS: they require AC_CANONICAL_HOST, which makes configure need
+# config.guess and config.sub in the source tree. Nothing reads rpl_malloc.
+AC_CHECK_FUNCS([malloc realloc floor memset pow sqrt strchr])
 AC_CHECK_LIB([xdr], [xdr_hyper])
 AC_CHECK_FUNCS([xdr_hyper])
 
@@ -592,7 +665,11 @@ echo "    "SPH flags "       " $FLAG_SPH_KERNEL $FLAG_DAMPING $FLAG_COOLING $FLA
 echo "    "Misc Flags "      " projections=$PROJECTIONS $FLAG_BIGKEYS smpcache=$smpcache sanitizer=$FLAG_SANITIZER collision=$FLAG_COLLISION $FLAG_STOCH
 echo "    "Load balancer "   " $DEFAULT_LB
 echo "    "CPU architecture" " $TARGET_ARCH
-
+if test -n "$FLAG_FLOAT"; then simd_prec=float; simd_lanes_cosmo=$simd_lanes_float; else simd_prec=double; simd_lanes_cosmo=$simd_lanes_double; fi
+echo "    "SIMD mode "       " $arch "($CXX_STD)"
+echo "    "SIMD width "      " $simd_lanes_cosmo lanes for $simd_prec gravity "(double $simd_lanes_double, float $simd_lanes_float)"
+echo "    "SIMD block "      " "$simd_block vector(s) per term pass ($simd_block_bytes bytes of term stack, budget $SIMD_BLOCK_BUDGET of L1d $simd_l1d bytes from $simd_l1d_src)"
+echo "    "Settings "        " hexadecapole=$(test -n "$HEXADECAPOLE" && echo yes || echo no) bigkeys=$(test -n "$FLAG_BIGKEYS" && echo yes || echo no) changesoft=$(test -n "$FLAG_CHANGESOFT" && echo yes || echo no) collision=$(test -n "$FLAG_COLLISION" && echo yes || echo no) smpcache=$smpcache
 if test x$ENABLE_CUDA = xyes; then
 	echo
 	echo " CUDA Options"

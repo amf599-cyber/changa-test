@@ -40,20 +40,12 @@ quiet       := $(if $(filter $(VERBOSE),1),,@)
 charmc      := @CHARM_PATH@/bin/charmc $(charm_quiet)
 target      := $(build_dir)/ChaNGa
 charmrun    := charmrun
-# C++ standard: C++17 when the compiler has it (native std::experimental::simd), else
-# C++11, the pristine fork's standard (legacy-* modes only). Set by configure.
+# C++ standard: C++17, required for native std::experimental::simd. Set by configure.
 cxx_std     := @CXX_STD@
 c_std       := c99
 opt_flag    := -O3
-# SIMD target flags, chosen by configure --enable-arch=MODE (see configure.ac):
-#   auto (default) probes the host:  avx512 > avx > sse2 on x86, neon on AArch64, else native
-#   native  -march=native, widest vectors the host has (512-bit preferred)
-#   avx512  AVX-512F/DQ, 512-bit: 16 float lanes, 8 double lanes
-#   avx     AVX/AVX2, 256-bit: 8 float lanes, 4 double lanes (AVX-512 disabled)
-#   sse2    SSE2, 128-bit: 4 float lanes, 2 double lanes (AVX and FMA disabled)
-#   neon    AArch64 NEON, 128-bit: 4 float lanes, 2 double lanes
-# Every mode adds -ffp-contract=off so results stay bit-exact with the fork.
-# Lane widths come from std::experimental::simd (native_simd), never hard-coded.
+# SIMD target flags from configure --enable-arch=MODE (native, avx512, avx,
+# sse2, neon, or auto). Every mode adds -ffp-contract=off.
 target_arch := @TARGET_ARCH@
 threads     := -lpthread
 
@@ -129,7 +121,7 @@ charm_modules := $(strip CkCache CkIO CkMulticast RefineLB \
                    GreedyLB RotateLB liveViz CkLoop)
 
 # ------- Helper Variables ----------------------------------------------------
-defines := $(strip @HEXADECAPOLE@ @FLAG_GDFORCE@ @FLAG_ARCH@  \
+defines := $(strip @HEXADECAPOLE@ @FLAG_GDFORCE@ \
           @FLAG_CHANGESOFT@ @FLAG_BIGKEYS@ @FLAG_DTADJUST@    \
           @FLAG_SPH_KERNEL@ @FLAG_COOLING@ @FLAG_DIFFUSION@   \
           @FLAG_FEEDBACKDIFFLIMIT@ @FLAG_CULLENALPHA@         \
@@ -157,7 +149,7 @@ basic_ldflags := $(debug_ldflags) $(cuda_ldflags) -L. -L@CHARM_PATH@/lib
 # can override our defaults here from the command line
 cpp_flags := $(includes) $(defines) @USER_CPPFLAGS@ @CPPFLAGS@ $(CPPFLAGS)
 c_flags   := $(basic_flags) -std=$(c_std) $(cpp_flags) @USER_CFLAGS@ $(CFLAGS)
-cxx_flags := $(basic_flags) -std=$(cxx_std) $(cpp_flags) @USER_CXXFLAGS@ $(CXXFLAGS)
+cxx_flags := $(basic_flags) -std=$(cxx_std) $(cpp_flags) @USER_CXXFLAGS@ @SIMD_BLOCK_FLAGS@ $(CXXFLAGS)
 ld_libs   := $(basic_ldlibs) @LIBS@ $(LDLIBS)
 ld_flags  := $(basic_ldflags) @USER_LDFLAGS@ @LDFLAGS@ $(LDFLAGS)
 
@@ -236,6 +228,20 @@ $(build_dir)/%.o: $(source_dir)/%.c
 
 # Use a conditional include so consecutive cleans work
 -include $(depend_files)
+
+# Regenerate the configure chain when its inputs change:
+# configure.ac -> configure, config.h.in -> config.status -> Makefile, config.h
+$(source_dir)/configure: $(source_dir)/configure.ac $(source_dir)/cuda.ac
+	$(quiet) cd $(source_dir) && autoconf
+
+$(source_dir)/config.h.in: $(source_dir)/configure.ac
+	$(quiet) cd $(source_dir) && autoheader
+
+$(build_dir)/config.status: $(source_dir)/configure
+	$(quiet) cd $(build_dir) && ./config.status --recheck
+
+$(build_dir)/Makefile $(build_dir)/config.h: $(source_dir)/Makefile.in $(source_dir)/config.h.in $(build_dir)/config.status
+	$(quiet) cd $(build_dir) && ./config.status
 
 # Force a rebuild if the compiler flags have changed
 .PHONY: force

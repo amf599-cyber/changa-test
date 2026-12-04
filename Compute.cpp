@@ -292,34 +292,27 @@ void GravityCompute::recvdParticles(ExternalGravityParticle *part,int num,int ch
       tp->myParticles[j].extpartmass += part[i].mass;
     }
 #endif
+  }
 
 #ifdef COSMO_EVENTS
-    double startTimer = CmiWallTimer();
+  double startTimer = CmiWallTimer();
 #endif
 #ifdef HPM_COUNTER
-    hpmStart(2,"particle force");
+  hpmStart(2,"particle force");
 #endif
-// Every CMK_SSE / #else pair below follows one convention: legacy intrinsic
-// builds keep the original AoS kernels, while the native path stages the
-// bucket into a BucketSoA (TreePiece::bucketSoAFor) and calls the *Native kernels.
-#if CMK_SSE
-    computed = partBucketForce(&part[i], reqnode, tp->myParticles, offset, activeRung);
-#else
-    computed = partBucketForceNative(&part[i], offset,
-        tp->bucketSoAFor(reqIDlist, reqnode, activeRung));
-#endif
+  // One staged pass over all num remote particles against reqnode.
+  computed = partBucketForceRange(part, num, reqnode, tp->myParticles, offset, activeRung);
 #ifdef HPM_COUNTER
-    hpmStop(2);
+  hpmStop(2);
 #endif
 #ifdef COSMO_EVENTS
-    traceUserBracketEvent(partForceUE, startTimer, CmiWallTimer());
+  traceUserBracketEvent(partForceUE, startTimer, CmiWallTimer());
 #endif
-  }
 #ifdef BENCHMARK_TIME_COMPUTE
   computeTimePart += CmiWallTimer() - startTime;
 #endif
   CkAssert(tp->particleInterRemote != NULL);
-  tp->particleInterRemote[chunk] += computed * num;
+  tp->particleInterRemote[chunk] += computed;
   tp->finishBucket(reqIDlist);
   CkAssert(state->counterArrays[1][chunk] >= 0);
   if (state->counterArrays[1][chunk] == 0) {
@@ -446,21 +439,11 @@ int GravityCompute::doWork(GenericTreeNode *node, TreeWalk *tw,
 #ifdef BENCHMARK_TIME_COMPUTE
     double startTime = CmiWallTimer();
 #endif
-// CMK_SSE: legacy AoS kernel. Native: BucketSoA batch (see note above).
-#if CMK_SSE
     int computed = nodeBucketForce(node,
                     (GenericTreeNode *)computeEntity,
                     tp->getParticles(),
                     tp->decodeOffset(reqID),
                     activeRung);
-#else
-    int computed = nodeBucketForceNative(node,
-                    (GenericTreeNode *)computeEntity,
-                    tp->decodeOffset(reqID),
-                    tp->bucketSoAFor(decodeReqID(reqID),
-                                     (GenericTreeNode *)computeEntity,
-                                     activeRung));
-#endif
     
     GenericTreeNode *b = (GenericTreeNode *)computeEntity;
     updateInterMass(b->particlePointer,b->firstParticle,b->lastParticle,node->moments.totalMass);
@@ -503,27 +486,12 @@ int GravityCompute::doWork(GenericTreeNode *node, TreeWalk *tw,
       double startTime = CmiWallTimer();
 #endif
       Vector3D<cosmoType> offset = tp->decodeOffset(reqID);
-// CMK_SSE: legacy AoS kernel. Native: BucketSoA batch (see note above).
-#if CMK_SSE
-      for(int i = node->firstParticle; i <= node->lastParticle; i++){
-        computed += partBucketForce(
-                                  &part[i-node->firstParticle],
-                                  (GenericTreeNode *)computeEntity,
-                                  tp->getParticles(),
-                                  offset,
-                                  activeRung);
-#else
-      BucketSoA &bs = tp->bucketSoAFor(decodeReqID(reqID),
+      computed += partBucketForceRange(part, node->lastParticle - node->firstParticle + 1,
                                        (GenericTreeNode *)computeEntity,
-                                       activeRung);
+                                       tp->getParticles(), offset, activeRung);
+      // updateInterMass only touches interMass, so it can run after the batched force pass.
+      GenericTreeNode *b = (GenericTreeNode *)computeEntity;
       for(int i = node->firstParticle; i <= node->lastParticle; i++){
-        computed += partBucketForceNative(
-                                  &part[i-node->firstParticle],
-                                  offset,
-                                  bs);
-#endif
-
-        GenericTreeNode *b = (GenericTreeNode *)computeEntity;
         updateInterMass(b->particlePointer,b->firstParticle,b->lastParticle,&part[i-node->firstParticle],offset);
       }
 #ifdef BENCHMARK_TIME_COMPUTE
@@ -626,8 +594,6 @@ int GravityCompute::computeParticleForces(TreePiece *ownerTP, GenericTreeNode *n
 #ifdef BENCHMARK_TIME_COMPUTE
   double startTime = CmiWallTimer();
 #endif
-// CMK_SSE: legacy AoS kernel. Native: BucketSoA batch (see note above).
-#if CMK_SSE
   for(int i = node->firstParticle; i <= node->lastParticle; i++){
     computed += partBucketForce(
                                   &part[i-node->firstParticle],
@@ -636,17 +602,6 @@ int GravityCompute::computeParticleForces(TreePiece *ownerTP, GenericTreeNode *n
                                   ownerTP->decodeOffset(reqID),
                                   activeRung);
   }
-#else
-  BucketSoA &bs = ownerTP->bucketSoAFor(decodeReqID(reqID),
-                                        (GenericTreeNode *)computeEntity,
-                                        activeRung);
-  for(int i = node->firstParticle; i <= node->lastParticle; i++){
-    computed += partBucketForceNative(
-                                  &part[i-node->firstParticle],
-                                  ownerTP->decodeOffset(reqID),
-                                  bs);
-  }
-#endif
 #ifdef BENCHMARK_TIME_COMPUTE
   computeTimePart += CmiWallTimer() - startTime;
 #endif
@@ -1351,50 +1306,47 @@ template<class type> int calcNodeForces(TreePiece *tp, int b, int activeRung,
     CkVec<type>& clist) {
 
   GravityParticle *particles = tp->getParticles();
-  int computed = 0;
-  for(unsigned int i = 0; i < clist.length(); i++){
+  GenericTreeNode *req = tp->getBucket(b);
+  // Stage the bucket once for the whole list, not once per source node.
+  return withBucketSoA(particles, req, activeRung, [&](BucketSoA &bs) {
+    int computed = 0;
+    for(unsigned int i = 0; i < clist.length(); i++){
 
 #ifdef CHANGA_REFACTOR_WALKCHECK_INTERLIST
-    GenericTreeNode *node = clist[i].node;
-    tp->addToBucketChecklist(b, node->getKey());
-    tp->combineKeys(node->getKey(), b);
+      GenericTreeNode *node = clist[i].node;
+      tp->addToBucketChecklist(b, node->getKey());
+      tp->combineKeys(node->getKey(), b);
 
-    // don't try to compute with empty nodes or
-    if(node->getType() == Empty
-        || node->getType() == CachedEmpty){
-      continue;
-    }
+      // don't try to compute with empty nodes or
+      if(node->getType() == Empty
+          || node->getType() == CachedEmpty){
+        continue;
+      }
 #endif
-// CMK_SSE: legacy AoS kernel. Native: BucketSoA batch (see note above).
-#if CMK_SSE
-    computed +=  nodeBucketForce(clist[i].node,
-        tp->getBucket(b),
-        particles,
-        tp->decodeOffset(clist[i].offsetID), activeRung);
-#else
-    computed +=  nodeBucketForceNative(clist[i].node,
-        tp->getBucket(b),
-        tp->decodeOffset(clist[i].offsetID),
-        tp->bucketSoAFor(b, tp->getBucket(b), activeRung));
-#endif
+      computed += nodeBucketForceNative(clist[i].node, req,
+          tp->decodeOffset(clist[i].offsetID), bs);
 #ifdef CHANGA_REFACTOR_PRINT_INTERACTIONS
-    if(b == TEST_BUCKET && tp->getIndex() == TEST_TP){
-      Vector3D<double> vec = tp->decodeOffset(clist[i].offsetID);
-      CkPrintf("[%d]: bucket %d with node %ld (%1.0f,%1.0f,%1.0f)\n", tp->thisIndex,  b, clist[i].node->getKey(), vec.x, vec.y, vec.z);
-    }
+      if(b == TEST_BUCKET && tp->getIndex() == TEST_TP){
+        Vector3D<double> vec = tp->decodeOffset(clist[i].offsetID);
+        CkPrintf("[%d]: bucket %d with node %ld (%1.0f,%1.0f,%1.0f)\n", tp->thisIndex,  b, clist[i].node->getKey(), vec.x, vec.y, vec.z);
+      }
 #endif
-  }
-  return computed;
+    }
+    return computed;
+  });
 }
 
 template<class type> int calcParticleForces(TreePiece *tp, int b, int activeRung,
     CkVec<type>& clist) {
 
   GravityParticle *particles = tp->getParticles();
-  int computed = 0;
-  // for each bunch of particles in list
-  for(unsigned int i = 0; i < clist.length(); i++){
-    type &cli = clist[i];
+  GenericTreeNode *req = tp->getBucket(b);
+  // Stage the bucket once for the whole list, not once per particle.
+  return withBucketSoA(particles, req, activeRung, [&](BucketSoA &bs) {
+    int computed = 0;
+    // for each bunch of particles in list
+    for(unsigned int i = 0; i < clist.length(); i++){
+      type &cli = clist[i];
 
 #ifdef CHANGA_REFACTOR_WALKCHECK_INTERLIST
       NodeKey key = cli.key;
@@ -1402,30 +1354,21 @@ template<class type> int calcParticleForces(TreePiece *tp, int b, int activeRung
       tp->combineKeys(key, b);
 #endif
 
-    // for each particle in a bunch
-    for(int j = 0; j < cli.numParticles; j++){
-// CMK_SSE: legacy AoS kernel. Native: BucketSoA batch (see note above).
-#if CMK_SSE
-      computed +=  partBucketForce(&cli.particles[j],
-          tp->getBucket(b),
-          particles,
-          cli.offset, activeRung);
-#else
-      computed +=  partBucketForceNative(&cli.particles[j],
-          cli.offset,
-          tp->bucketSoAFor(b, tp->getBucket(b), activeRung));
-#endif
+      // for each particle in a bunch
+      for(int j = 0; j < cli.numParticles; j++){
+        computed += partBucketForceNative(&cli.particles[j], cli.offset, bs);
 
 #ifdef CHANGA_REFACTOR_PRINT_INTERACTIONS
-      if(b == TEST_BUCKET && tp->getIndex() == TEST_TP){
-        Vector3D<double> &vec = cli.offset;
-        CkPrintf("[%d]: bucket %d with remote part %ld (%1.0f,%1.0f,%1.0f)\n",
-          tp->thisIndex, b, cli.key, vec.x, vec.y, vec.z);
-      }
+        if(b == TEST_BUCKET && tp->getIndex() == TEST_TP){
+          Vector3D<double> &vec = cli.offset;
+          CkPrintf("[%d]: bucket %d with remote part %ld (%1.0f,%1.0f,%1.0f)\n",
+            tp->thisIndex, b, cli.key, vec.x, vec.y, vec.z);
+        }
 #endif
+      }
     }
-  }
-  return computed;
+    return computed;
+  });
 }
 
 /// @brief Check for computation
@@ -1584,16 +1527,9 @@ void ListCompute::stateReady(State *state_, TreePiece *tp, int chunk, int start,
 	      tmpPart.soft = m.soft;
 	      tmpPart.position = m.cm;
 
-// CMK_SSE: legacy AoS kernel. Native: BucketSoA batch (see note above).
-#if CMK_SSE
 	      GravityParticle *particles = tp->getParticles();
 	      partBucketForce(&tmpPart, bucketNode, particles,
 			      tp->decodeOffset(clist[i].offsetID), activeRung);
-#else
-	      partBucketForceNative(&tmpPart,
-			      tp->decodeOffset(clist[i].offsetID),
-			      tp->bucketSoAFor(b, bucketNode, activeRung));
-#endif
 	      continue;
 	    }
 #endif

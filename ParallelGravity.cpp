@@ -2717,15 +2717,8 @@ void Main::setupICs() {
 #ifdef COLLISION
   ofsLog << " COLLISION";
 #endif
-#ifdef CMK_USE_SSE2
-  ofsLog << " CMK_USE_SSE2";
-#endif
-#ifdef CMK_USE_AVX
-  ofsLog << " CMK_USE_AVX";
-#endif
-// Logged when no legacy SIMD flag is set, i.e. the std::experimental::simd path.
-#ifndef CMK_SSE
-  ofsLog << " NATIVE_SIMD";
+#ifdef CHANGA_SIMD_BLOCK_MULT
+  ofsLog << " CHANGA_SIMD_BLOCK_MULT=" << CHANGA_SIMD_BLOCK_MULT;
 #endif
 #ifdef COSMO_FLOAT
   ofsLog << " COSMO_FLOAT";
