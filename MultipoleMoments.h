@@ -20,7 +20,7 @@
 
 #include "SSEdefs.h"
 
-#if CMK_SSE && defined(HEXADECAPOLE)
+#if CMK_SSE && defined(HEXADECAPOLE) 
 /*
  ** This is a new fast version of QEVAL which evaluates
  ** the interaction due to the reduced moment 'm'.
@@ -157,94 +157,6 @@ void momEvalFmomrcm(FMOMR *m,SSEcosmoType u,SSEcosmoType dir,SSEcosmoType x,
     *az += dir*(xz + xxz + tz - z*g0);
     *magai = g0*dir;
     }
-#endif
-
-#ifdef HEXADECAPOLE
-#if !CMK_SSE
-// Component form of momEvalFmomrcm for the SIMD path. Same operation order
-// as the fork function, so results stay bit-identical. Native SIMD values are
-// passed as separate components; no Vector3D is used.
-//
-// Inputs:  m        hexadecapole multipole moments of one node (scalars, converted to cosmoType per lane);
-//          u        node radius term (SIMD, one lane per particle);
-//          dir      direction sign (SIMD, +1 or -1 per lane);
-//          x,y,z    displacement components from the node centre (SIMD);
-// Outputs: *fPot    potential (SIMD, written);
-//          *axp,*ayp,*azp acceleration components (SIMD, accumulated);
-//          *magai   per-lane gravity magnitude term (SIMD, written).
-// Role: evaluates the hexadecapole far-field contribution of one node for a
-// vector of particles in gravity.h termBatchSoA, replacing the Vector3D version.
-inline void momEvalFmomrcmNative(const FMOMR *m, SSEcosmoType u, SSEcosmoType dir,
-				 SSEcosmoType rx, SSEcosmoType ry, SSEcosmoType rz,
-				 SSEcosmoType *fPot,
-				 SSEcosmoType *axp, SSEcosmoType *ayp, SSEcosmoType *azp,
-				 SSEcosmoType *magai) {
-  // 1.0f/3.0f (float precision) is kept on purpose: the fork's vector path
-  // in MultipoleMoments.h uses the same constant, so changing it breaks
-  // bit-exactness.
-  const SSEcosmoType onethird = 1.0f/3.0f;
-  SSEcosmoType xx,xy,xz,yy,yz,zz;
-  SSEcosmoType xxx,xxy,xxz,xyy,yyy,yyz,xyz;
-  SSEcosmoType g0,g2,g3,g4;
-
-  u *= dir;
-  g0 = dir;
-  g2 = 3*dir*u*u;
-  g3 = 5*g2*u;
-  g4 = 7*g3*u;
-  SSEcosmoType x = rx*dir, y = ry*dir, z = rz*dir;
-  xx = COSMO_CONST(0.5)*x*x;
-  xy = x*y;
-  xz = x*z;
-  yy = COSMO_CONST(0.5)*y*y;
-  yz = y*z;
-  zz = COSMO_CONST(0.5)*z*z;
-  xxx = x*(onethird*xx - zz);
-  xxz = z*(xx - onethird*zz);
-  yyy = y*(onethird*yy - zz);
-  yyz = z*(yy - onethird*zz);
-  xx -= zz;
-  yy -= zz;
-  xxy = y*xx;
-  xyy = x*yy;
-  xyz = xy*z;
-
-  // momFloat members are converted to the SIMD type before use, as in
-  // momEvalMomr. A double * native_simd<float> product has no operator.
-  auto mf = [](momFloat v) {
-    return SSEcosmoType(static_cast<cosmoType>(v));
-  };
-  SSEcosmoType tx = g4*(mf(m->xxxx)*xxx + mf(m->xyyy)*yyy + mf(m->xxxy)*xxy
-			+ mf(m->xxxz)*xxz + mf(m->xxyy)*xyy + mf(m->xxyz)*xyz
-			+ mf(m->xyyz)*yyz);
-  SSEcosmoType ty = g4*(mf(m->xyyy)*xyy + mf(m->xxxy)*xxx + mf(m->yyyy)*yyy
-			+ mf(m->yyyz)*yyz + mf(m->xxyy)*xxy + mf(m->xxyz)*xxz
-			+ mf(m->xyyz)*xyz);
-  SSEcosmoType tz = g4*(-mf(m->xxxx)*xxz - mf(m->xyyy + m->xxxy)*xyz
-			- mf(m->yyyy)*yyz + mf(m->xxxz)*xxx + mf(m->yyyz)*yyy
-			- mf(m->xxyy)*(xxz + yyz) + mf(m->xxyz)*xxy
-			+ mf(m->xyyz)*xyy);
-  g4 = COSMO_CONST(0.25)*(tx*x + ty*y + tz*z);
-  SSEcosmoType cx = g3*(mf(m->xxx)*xx + mf(m->xyy)*yy + mf(m->xxy)*xy
-			+ mf(m->xxz)*xz + mf(m->xyz)*yz);
-  SSEcosmoType cy = g3*(mf(m->xyy)*xy + mf(m->xxy)*xx + mf(m->yyy)*yy
-			+ mf(m->yyz)*yz + mf(m->xyz)*xz);
-  SSEcosmoType cz = g3*(-mf(m->xxx + m->xyy)*xz - mf(m->xxy + m->yyy)*yz
-			+ mf(m->xxz)*xx + mf(m->yyz)*yy + mf(m->xyz)*xy);
-  g3 = onethird*(cx*x + cy*y + cz*z);
-  SSEcosmoType vx = g2*(mf(m->xx)*x + mf(m->xy)*y + mf(m->xz)*z);
-  SSEcosmoType vy = g2*(mf(m->yy)*y + mf(m->xy)*x + mf(m->yz)*z);
-  SSEcosmoType vz = g2*(-mf(m->xx + m->yy)*z + mf(m->xz)*x + mf(m->yz)*y);
-  g2 = COSMO_CONST(0.5)*(vx*x + vy*y + vz*z);
-  g0 *= mf(m->m);
-  *fPot += -(g0 + g2 + g3 + g4);
-  g0 += 5*g2 + 7*g3 + 9*g4;
-  *axp += (vx + cx + tx - x*g0) * dir;
-  *ayp += (vy + cy + ty - y*g0) * dir;
-  *azp += (vz + cz + tz - z*g0) * dir;
-  *magai = g0*dir;
-}
-#endif
 #endif
 
 /// A representation of a multipole expansion.

@@ -171,7 +171,7 @@ AC_DEFUN([ARG_ENABLE],
 ])
 
 # Select target CPU architecture (this determines the native SIMD vector width)
-AC_ARG_ENABLE([arch], [AS_HELP_STRING([--enable-arch=MODE], [SIMD mode: auto (default: native on x86, neon on ARM), native (x86 only: widest the host supports via -march=native), avx512 (16/8 lanes), avx (8/4), sse2 (4/2), neon (ARM NEON, 128-bit: 4/2 lanes on AArch64, 4/0 on ARMv7 where double SIMD is absent)])],
+AC_ARG_ENABLE([arch], [AS_HELP_STRING([--enable-arch=MODE], [SIMD mode: auto (default: highest the build host supports: neon on ARM; avx512, then avx2, then avx on x86), native (x86 only: widest the host supports via -march=native), avx512 (AVX-512F/DQ, 16/8 lanes), avx2 (AVX2, 8/4 lanes), avx (AVX, 8/4 lanes), sse2 (4/2 lanes), neon (ARM NEON, 128-bit: 4/2 lanes on AArch64, 4/0 on ARMv7 where double SIMD is absent)])],
 			  [arch=$enableval], [arch=auto])
 AC_ARG_ENABLE([neon], [AS_HELP_STRING([--enable-neon], [same as --enable-arch=neon: require ARM NEON, and stop with an error if the target lacks it. Compatible with --enable-arch=auto.])],
 			  [if test x$enableval = xyes; then
@@ -189,9 +189,9 @@ AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [[
 ]])], [target_x86=yes], [target_x86=no])
 AC_LANG_POP([C++])
 
-# auto: ARM NEON when the target has it. Otherwise the widest x86 AVX the host supports:
-# AVX-512F/DQ, then AVX. SSE2 is never chosen automatically, and a host with none of
-# these stops configure with a message. Float is never chosen automatically; use
+# auto: ARM NEON when the target has it. Otherwise the widest x86 SIMD the host supports:
+# AVX-512F/DQ, then AVX2, then AVX. SSE2 is never chosen automatically, and a host with none
+# of these stops configure with a message. Float is never chosen automatically; use
 # --enable-float for it.
 if test x$arch = xauto; then
 	if test x$have_stdx_simd = xno; then
@@ -215,6 +215,13 @@ if test x$arch = xauto; then
 ]])], [auto_isa=avx512], [auto_isa=none])
 		if test x$auto_isa = xnone; then
 			AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [[
+#if !defined(__AVX2__)
+#error host lacks AVX2
+#endif
+]])], [auto_isa=avx2], [auto_isa=none])
+		fi
+		if test x$auto_isa = xnone; then
+			AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [[
 #if !defined(__AVX__)
 #error host lacks AVX
 #endif
@@ -224,11 +231,12 @@ if test x$arch = xauto; then
 	CXXFLAGS=$ac_save_CXXFLAGS
 	AC_LANG_POP([C++])
 	if test x$auto_isa = xnone; then
-		AC_MSG_ERROR([auto: no supported SIMD path on this target. ChaNGa's SIMD layer needs ARM NEON, or x86 AVX-512F/DQ or AVX. None was found, so configure stops here. Use a machine with one of these, or see SIMD_BUILD.md.])
+		AC_MSG_ERROR([auto: no supported SIMD path on this target. ChaNGa's SIMD layer needs ARM NEON, or x86 AVX-512F/DQ, AVX2, or AVX. None was found on this build host, so configure stops here. Use a machine with one of these, or see SIMD_BUILD.md.])
 	fi
 	arch=$auto_isa
 	AC_MSG_NOTICE([auto: selected SIMD mode is $arch])
 fi
+
 # -march=native and -mprefer-vector-width are x86 flags, so native on a non-x86 target means neon.
 if test x$arch = xnative && test x$target_x86 = xno; then
 	arch=neon
@@ -257,18 +265,23 @@ if test x$arch = xneon; then
 #if !defined(__ARM_NEON)
 #error no ARM NEON on this target
 #endif
-]])], [neon_flags="-march=armv7-a -mfpu=neon"], [AC_MSG_ERROR([--enable-arch=neon requires an ARM target with NEON])])
+]])], [neon_flags="-march=armv7-a -mfpu=neon"], [AC_MSG_ERROR([--enable-arch=neon needs an ARM target with NEON, and this target has none. Use an x86 mode or --enable-arch=auto.])])
 	fi
 	CXXFLAGS=$ac_save_CXXFLAGS
 	AC_LANG_POP([C++])
 fi
-# Explicit x86 modes must match this host's ISA (checked with -march=native, which
-# reflects the host CPU). Without this, a mode the CPU lacks would build and then
-# die with SIGILL at run time. neon is checked by its own probe above.
+# Explicit x86 modes must be built for an x86 target, and must match this host's ISA
+# (checked with -march=native, which reflects the host CPU). Without the host check, a
+# mode the CPU lacks would build and then die with SIGILL at run time.
+# neon is checked by its own probe above.
 case $arch in
-	avx512 | avx | sse2 | native )
+	avx512 | avx2 | avx | sse2 | native )
+		if test x$target_x86 = xno; then
+			AC_MSG_ERROR([--enable-arch=$arch is an x86 mode, but this target is not x86. Use --enable-arch=neon or --enable-arch=auto on ARM.])
+		fi
 		case $arch in
 			avx512 ) host_isa='defined(__AVX512F__) && defined(__AVX512DQ__)'; host_name=AVX-512F/DQ ;;
+			avx2 ) host_isa='defined(__AVX2__)'; host_name=AVX2 ;;
 			avx ) host_isa='defined(__AVX__)'; host_name=AVX ;;
 			*) host_isa='defined(__SSE2__)'; host_name=SSE2 ;;
 		esac
@@ -276,9 +289,6 @@ case $arch in
 		ac_save_CXXFLAGS=$CXXFLAGS
 		CXXFLAGS="$CXXFLAGS -march=native"
 		AC_COMPILE_IFELSE([AC_LANG_PROGRAM([], [[
-#if !(defined(__x86_64__) || defined(__i386__))
-#error --enable-arch needs an x86 target for this mode
-#endif
 #if !($host_isa)
 #error host CPU lacks the ISA this mode requires
 #endif
@@ -286,7 +296,7 @@ case $arch in
 		CXXFLAGS=$ac_save_CXXFLAGS
 		AC_LANG_POP([C++])
 		if test x$host_ok = xno; then
-			AC_MSG_ERROR([--enable-arch=$arch needs $host_name on an x86 host, and this target does not provide it. Choose a mode this machine supports, or use --enable-arch=auto.])
+			AC_MSG_ERROR([--enable-arch=$arch needs $host_name, and this build host CPU does not have it, so the binary would fault at run time. Choose a mode this CPU supports, or use --enable-arch=auto.])
 		fi
 		;;
 esac
@@ -294,7 +304,9 @@ esac
 #   native  : -march=native, widest vectors the host supports (512-bit preferred). x86 only;
 #             on a non-x86 target it resolves to neon.
 #   avx512  : AVX-512F/DQ, 512-bit vectors: 16 float lanes, 8 double lanes.
-#   avx     : AVX/AVX2 width (256-bit): 8 float lanes, 4 double lanes. AVX-512 disabled.
+#   avx2    : AVX2 and FMA-capable CPUs, 256-bit vectors: 8 float lanes, 4 double lanes.
+#             AVX-512 disabled.
+#   avx     : AVX only (no AVX2, no AVX-512), 256-bit vectors: 8 float lanes, 4 double lanes.
 #   sse2    : SSE2 width (128-bit): 4 float lanes, 2 double lanes. AVX and FMA disabled.
 #   neon    : ARM NEON (128-bit). AArch64: -march=armv8-a, 4 float / 2 double lanes.
 #             32-bit ARMv7: -march=armv7-a -mfpu=neon, 4 float lanes; NEON has no
@@ -302,11 +314,12 @@ esac
 #             The Charm build must use the same float ABI (hard or soft) as ChaNGa.
 case $arch in
 	sse2    ) TARGET_ARCH="-march=native -mno-avx -ffp-contract=off" ;;
-	avx     ) TARGET_ARCH="-march=native -mno-avx512f -ffp-contract=off" ;;
+	avx     ) TARGET_ARCH="-march=native -mno-avx512f -mno-avx2 -mavx -ffp-contract=off" ;;
+	avx2    ) TARGET_ARCH="-march=native -mno-avx512f -mavx2 -ffp-contract=off" ;;
 	avx512  ) TARGET_ARCH="-march=native -mavx512f -mavx512dq -mprefer-vector-width=512 -ffp-contract=off" ;;
 	native  ) TARGET_ARCH="-march=native -mprefer-vector-width=512 -ffp-contract=off" ;;
 	neon    ) TARGET_ARCH="$neon_flags -ffp-contract=off" ;;
-	*       ) AC_MSG_ERROR([invalid argument for '--enable-arch': $arch]) ;;
+	*       ) AC_MSG_ERROR([invalid argument for '--enable-arch': $arch (valid: auto, native, avx512, avx2, avx, sse2, neon)]) ;;
 esac
 AC_SUBST([TARGET_ARCH])
 
@@ -639,9 +652,8 @@ AC_C_INLINE
 AC_TYPE_SIZE_T
 AC_CHECK_TYPES([u_int64_t, u_quad_t, int64_t, quad_t, quad])
 
-# Checks for library functions. AC_FUNC_MALLOC and AC_FUNC_REALLOC are replaced
-# by AC_CHECK_FUNCS: they require AC_CANONICAL_HOST, which makes configure need
-# config.guess and config.sub in the source tree. Nothing reads rpl_malloc.
+# Checks for library functions. AC_FUNC_MALLOC and AC_FUNC_REALLOC are not used:
+# they would need the rpl_malloc replacement, which nothing reads.
 AC_CHECK_FUNCS([malloc realloc floor memset pow sqrt strchr])
 AC_CHECK_LIB([xdr], [xdr_hyper])
 AC_CHECK_FUNCS([xdr_hyper])

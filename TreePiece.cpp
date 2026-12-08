@@ -2052,10 +2052,6 @@ void TreePiece::drift(double dDelta,  // time step in x containing
     delete[] bucketReqs;
     bucketReqs = NULL;
   }
-  if(bucketSoA != NULL) {
-    delete[] bucketSoA;
-    bucketSoA = NULL;
-  }
 
   boundingBox.reset();
   int bInBox = 1;
@@ -2655,10 +2651,6 @@ void TreePiece::buildTree(int bucketSize, const CkCallback& cb)
   if(bucketReqs != NULL) {
     delete[] bucketReqs;
     bucketReqs = NULL;
-  }
-  if(bucketSoA != NULL) {
-    delete[] bucketSoA;
-    bucketSoA = NULL;
   }
   bBucketsInited = false;
 #ifdef PUSH_GRAVITY
@@ -3812,20 +3804,6 @@ void TreePiece::startNextBucket() {
 #endif
 }
 
-#if !CMK_SSE
-/// Stages bucket b's active particles into its SoA when it is not already
-/// staged. Staging can happen during the walk; calculateEwald/callBucketEwald
-/// and finishBucket suspend the bucket (writing results back to the AoS). A
-/// later call restages it from the AoS, which holds the accumulated values.
-BucketSoA &TreePiece::bucketSoAFor(int b, Tree::GenericTreeNode *req,
-                                   int activeRung) {
-  BucketSoA &bs = bucketSoA[b];
-  if (!bs.staged)
-    stageBucket(bs, req, myParticles, activeRung);
-  return bs;
-}
-#endif
-
 /*inline*/
 void TreePiece::finishBucket(int iBucket) {
   BucketGravityRequest *req = &bucketReqs[iBucket];
@@ -3843,9 +3821,6 @@ void TreePiece::finishBucket(int iBucket) {
 
   // XXX finished means Ewald is done.
   if(req->finished && remaining == 0) {
-#if !CMK_SSE
-    suspendBucket(bucketSoA[iBucket]);
-#endif
     sLocalGravityState->myNumParticlesPending -= 1;
 
 #ifdef COSMO_PRINT_BK
@@ -4230,9 +4205,6 @@ void TreePiece::calculateEwald(dummyMsg *msg) {
     unsigned int i=0;
     while (i < yield_num && ewaldCurrentBucket < numBuckets) {
       if (!useckloop) {
-#if !CMK_SSE
-	suspendBucket(bucketSoA[ewaldCurrentBucket]);
-#endif
 	BucketEwald(bucketList[ewaldCurrentBucket], nReplicas, fEwCut);
       }
 
@@ -4260,9 +4232,6 @@ bool TreePiece::otherIdlePesAvail() {
 }
 
 void TreePiece::callBucketEwald(int id) {
-#if !CMK_SSE
-  suspendBucket(bucketSoA[id]);
-#endif
   BucketEwald(bucketList[id], nReplicas, fEwCut);
 }
 
@@ -5108,7 +5077,6 @@ void TreePiece::startGravity(int am, // the active mask for multistepping
     	     thisIndex,numBuckets);
 
   if (bucketReqs==NULL) bucketReqs = new BucketGravityRequest[numBuckets];
-  if (bucketSoA==NULL) bucketSoA = new BucketSoA[numBuckets];
 
 
   ewaldCurrentBucket = 0;

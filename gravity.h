@@ -169,67 +169,76 @@ static_assert(10 * SIMD_BLOCK_VECS * sizeof(SSEcosmoType) <= CHANGA_SIMD_BLOCK_B
 
 /// FORCE_SOA_FIELDS is the number of per-particle cosmoType arrays in
 /// ActiveSoA (px through az), so one bind() buffer holds
-/// FORCE_SOA_FIELDS * nPad values.
+/// FORCE_SOA_FIELDS * n values.
 enum { FORCE_SOA_FIELDS = 10 };
 
-/// Padded SoA of one bucket's active particles, with FORCE_SOA_FIELDS arrays
-/// of nPad lanes each. Lanes from n to nPad are zeroed so whole SIMD vectors
-/// can be loaded; the kernels' masks keep those lanes from contributing, and
-/// the write-back reads only the first n lanes.
-/// @var n     Number of active particles.
-/// @var nPad  n rounded up to a multiple of SSE_VECTOR_WIDTH.
+/// SoA of one bucket's active particles, with FORCE_SOA_FIELDS arrays of n
+/// lanes each. There is no padding: termBatchSoA loads and stores a partial
+/// final vector through a zero-filled staging copy (loadLanes, storeLanes).
+/// @var n  Number of active particles.
 /// @var px..az  Pointers into the caller's storage: position, softening, mass,
 ///            and dtGrav inputs; potential and acceleration outputs.
 struct ActiveSoA {
   int n;
-  int nPad;
   cosmoType *px, *py, *pz, *soft, *mass, *dtGrav, *potential, *ax, *ay, *az;
 
-  /// Default constructor, initializes n and nPad to zero.
-  ActiveSoA() : n(0), nPad(0) {}
+  /// Default constructor, initializes n to zero.
+  ActiveSoA() : n(0) {}
 
-  /// Rounds count up to a whole number of SIMD vectors.
-  /// @param n     Particle count.
-  /// @return      n rounded up to a multiple of SSE_VECTOR_WIDTH.
-  static int padded(int n) {
-    return ((n + SSE_VECTOR_WIDTH - 1) / SSE_VECTOR_WIDTH) * SSE_VECTOR_WIDTH;
-  }
-
-  /// Points the fields at base, which must hold FORCE_SOA_FIELDS *
-  /// padded(count) values.
+  /// Points the fields at base, which must hold FORCE_SOA_FIELDS * count values.
   void bind(cosmoType *base, int count) {
     n = count;
-    nPad = padded(count);
     px = base;
-    py = px + nPad;
-    pz = py + nPad;
-    soft = pz + nPad;
-    mass = soft + nPad;
-    dtGrav = mass + nPad;
-    potential = dtGrav + nPad;
-    ax = potential + nPad;
-    ay = ax + nPad;
-    az = ay + nPad;
+    py = px + n;
+    pz = py + n;
+    soft = pz + n;
+    mass = soft + n;
+    dtGrav = mass + n;
+    potential = dtGrav + n;
+    ax = potential + n;
+    ay = ax + n;
+    az = ay + n;
   }
 
-  /// Copies the AoS particles act[0..n) into the SoA in one pass over the
-  /// padded lanes, zeroing lanes from n to nPad.
+  /// Copies the AoS particles act[0..n) into the SoA.
   void gather(GravityParticle **act) {
-    for (int i = 0; i < nPad; ++i) {
-      const GravityParticle *p = i < n ? act[i] : nullptr;
-      px[i] = p ? p->position.x : 0.0;
-      py[i] = p ? p->position.y : 0.0;
-      pz[i] = p ? p->position.z : 0.0;
-      soft[i] = p ? p->soft : 0.0;
-      mass[i] = p ? p->mass : 0.0;
-      dtGrav[i] = p ? p->dtGrav : 0.0;
-      potential[i] = p ? p->potential : 0.0;
-      ax[i] = p ? p->treeAcceleration.x : 0.0;
-      ay[i] = p ? p->treeAcceleration.y : 0.0;
-      az[i] = p ? p->treeAcceleration.z : 0.0;
+    for (int i = 0; i < n; ++i) {
+      const GravityParticle *p = act[i];
+      px[i] = p->position.x;
+      py[i] = p->position.y;
+      pz[i] = p->position.z;
+      soft[i] = p->soft;
+      mass[i] = p->mass;
+      dtGrav[i] = p->dtGrav;
+      potential[i] = p->potential;
+      ax[i] = p->treeAcceleration.x;
+      ay[i] = p->treeAcceleration.y;
+      az[i] = p->treeAcceleration.z;
     }
   }
 };
+
+/// Loads valid (<= SSE_VECTOR_WIDTH) lanes from p. Lanes past valid are zero.
+inline SSEcosmoType loadLanes(const cosmoType *p, int valid) {
+  if (valid == SSE_VECTOR_WIDTH)
+    return sseLoad(p);
+  alignas(64) cosmoType tmp[SSE_VECTOR_WIDTH] = {};
+  for (int l = 0; l < valid; ++l)
+    tmp[l] = p[l];
+  return sseLoad(tmp);
+}
+
+/// Stores the first valid (<= SSE_VECTOR_WIDTH) lanes of v to p.
+inline void storeLanes(cosmoType *p, SSEcosmoType v, int valid) {
+  if (valid == SSE_VECTOR_WIDTH) {
+    sseStore(p, v);
+    return;
+  }
+  alignas(64) cosmoType tmp[SSE_VECTOR_WIDTH];
+  sseStore(tmp, v);
+  for (int l = 0; l < valid; ++l)
+    p[l] = tmp[l];
+}
 
 /// Pass-scoped state for one bucket's active particles. Only valid inside
 /// withBucketSoA, which owns the storage behind every pointer here.
@@ -237,7 +246,7 @@ struct ActiveSoA {
 /// indexes nodes, order[k] < 0 indexes parts as ~order[k]. flushTerms
 /// applies them in that order, so each particle's accumulation matches the
 /// scalar walk. Each queue holds up to TERM_BATCH_MAX entries.
-/// @var soa     Padded SoA of the active particles.
+/// @var soa     SoA of the active particles.
 /// @var nodes   Queued node terms (copied moments, walk order).
 /// @var parts   Queued particle terms (offset + position precomputed).
 /// @var order   Walk-order index into nodes (>= 0) or parts (~value < 0).
@@ -391,7 +400,7 @@ int openSoftening(Tree::GenericTreeNode *node, Tree::GenericTreeNode *myNode,
 static int forProgress = 0;
 #endif
 
-// Masked SIMD kernel over padded SoA lanes. Terms are applied in queue
+// Masked SIMD kernel over SoA lanes. Terms are applied in queue
 // order for every register, so each lane accumulates exactly as master's
 // scalar walk (nodeBucketForce, partBucketForce) does. Positions and
 // accelerations are carried as separate x, y, z native_simd registers rather
@@ -401,14 +410,13 @@ static int forProgress = 0;
 /// @param parts  Queued particle terms, indexed by ~order[k] < 0.
 /// @param order  Walk-order list of term indices, length nt.
 /// @param nt     Number of queued terms to apply.
-/// @param s      Padded SoA whose force fields are accumulated in place.
-/// @param nPad   Lane count of s (a multiple of SSE_VECTOR_WIDTH).
+/// @param s      SoA whose force fields are accumulated in place.
 inline void termBatchSoA(const BucketNodeTerm *nodes,
 			 const BucketPartTerm *parts,
 			 const int *order, int nt,
-			 const ActiveSoA &s, int nPad) {
+			 const ActiveSoA &s) {
   const int blkLanes = SIMD_BLOCK_VECS * SSE_VECTOR_WIDTH;
-  for (int ib=0; ib<nPad; ib+=blkLanes) {
+  for (int ib=0; ib<s.n; ib+=blkLanes) {
 #ifdef CMK_VERSION_BLUEGENE
     if (++forProgress > 200) {
       forProgress = 0;
@@ -418,8 +426,8 @@ inline void termBatchSoA(const BucketNodeTerm *nodes,
       CmiNetworkProgress();
     }
 #endif
-    const int nv = (nPad-ib < blkLanes) ? (nPad-ib)/SSE_VECTOR_WIDTH
-                                        : SIMD_BLOCK_VECS;
+    const int vecsLeft = (s.n - ib + SSE_VECTOR_WIDTH - 1) / SSE_VECTOR_WIDTH;
+    const int nv = vecsLeft < SIMD_BLOCK_VECS ? vecsLeft : SIMD_BLOCK_VECS;
     SSEcosmoType packedX[SIMD_BLOCK_VECS], packedY[SIMD_BLOCK_VECS];
     SSEcosmoType packedZ[SIMD_BLOCK_VECS];
     SSEcosmoType accX[SIMD_BLOCK_VECS], accY[SIMD_BLOCK_VECS];
@@ -430,16 +438,17 @@ inline void termBatchSoA(const BucketNodeTerm *nodes,
     SSEcosmoType packedSoft[SIMD_BLOCK_VECS];
     for (int u=0; u<nv; ++u) {
       const int i = ib + u*SSE_VECTOR_WIDTH;
-      packedX[u] = sseLoad(s.px + i);
-      packedY[u] = sseLoad(s.py + i);
-      packedZ[u] = sseLoad(s.pz + i);
-      accX[u] = sseLoad(s.ax + i);
-      accY[u] = sseLoad(s.ay + i);
-      accZ[u] = sseLoad(s.az + i);
-      packedPotential[u] = sseLoad(s.potential + i);
-      packedMass[u] = sseLoad(s.mass + i);
-      packedDtGrav[u] = sseLoad(s.dtGrav + i);
-      packedSoft[u] = sseLoad(s.soft + i);
+      const int valid = std::min(SSE_VECTOR_WIDTH, s.n - i);
+      packedX[u] = loadLanes(s.px + i, valid);
+      packedY[u] = loadLanes(s.py + i, valid);
+      packedZ[u] = loadLanes(s.pz + i, valid);
+      accX[u] = loadLanes(s.ax + i, valid);
+      accY[u] = loadLanes(s.ay + i, valid);
+      accZ[u] = loadLanes(s.az + i, valid);
+      packedPotential[u] = loadLanes(s.potential + i, valid);
+      packedMass[u] = loadLanes(s.mass + i, valid);
+      packedDtGrav[u] = loadLanes(s.dtGrav + i, valid);
+      packedSoft[u] = loadLanes(s.soft + i, valid);
     }
     for (int k=0; k<nt; ++k) {
       if (order[k] < 0) {
@@ -476,50 +485,54 @@ inline void termBatchSoA(const BucketNodeTerm *nodes,
       const MultipoleMoments &m = nodes[order[k]].m;
       const Vector3D<cosmoType> &cm = nodes[order[k]].cm;
       const SSEcosmoType cmX(cm.x), cmY(cm.y), cmZ(cm.z);
+      const SSEcosmoType mTotal(CONVERT_TO_COSMO_TYPE m.totalMass);
+#ifndef HEXADECAPOLE
+      // Node-wide broadcasts, shared by every vector in the block.
+      const SSEcosmoType nSoft(CONVERT_TO_COSMO_TYPE m.soft);
+      const SSEcosmoType qxx(CONVERT_TO_COSMO_TYPE m.xx);
+      const SSEcosmoType qxy(CONVERT_TO_COSMO_TYPE m.xy);
+      const SSEcosmoType qxz(CONVERT_TO_COSMO_TYPE m.xz);
+      const SSEcosmoType qyy(CONVERT_TO_COSMO_TYPE m.yy);
+      const SSEcosmoType qyz(CONVERT_TO_COSMO_TYPE m.yz);
+      const SSEcosmoType qzz(CONVERT_TO_COSMO_TYPE m.zz);
+      const SSEcosmoType tr = COSMO_CONST(0.5)*(qxx + qyy + qzz);
+#endif
       for (int u=0; u<nv; ++u) {
         SSEcosmoType rx = packedX[u] - cmX;
         SSEcosmoType ry = packedY[u] - cmY;
         SSEcosmoType rz = packedZ[u] - cmZ;
         SSEcosmoType rsq = rx*rx + ry*ry + rz*rz;
         SSEMask select = rsq > COSMO_CONST(0.0);
-        // Self and padded lanes only: nothing to accumulate.
+        // Self and tail lanes only: nothing to accumulate.
         if (sseNone(select)) continue;
-        // Masked-off lanes: 1/sqrt(0) is inf for self and padded lanes.
-        SSEcosmoType dir = sseAnd(select, COSMO_CONST(1.0)/sqrt(rsq));
+        // Masked-off lanes get inf or NaN here. The output masks below
+        // replace them with zero, so no separate input mask is needed.
+        SSEcosmoType dir = COSMO_CONST(1.0)/sqrt(rsq);
 #ifdef HEXADECAPOLE
+        SSEcosmoType dirM = sseAnd(select, dir);
         SSEcosmoType magai;
-        momEvalFmomrcmNative(&m.mom, m.getRadius(), dir, rx, ry, rz,
+        momEvalFmomrcmNative(&m.mom, m.getRadius(), dirM, rx, ry, rz,
 			     &packedPotential[u], &accX[u], &accY[u], &accZ[u],
 			     &magai);
-        SSEcosmoType idt2 = (packedMass[u] + m.totalMass)*dir*dir*dir;
+        SSEcosmoType idt2 = (packedMass[u] + m.totalMass)*dirM*dirM*dirM;
 #else
-        SSEcosmoType twoh = CONVERT_TO_COSMO_TYPE m.soft + packedSoft[u];
+        SSEcosmoType twoh = nSoft + packedSoft[u];
         SSEcosmoType a, b, c, d;
         SPLINEQNative(dir, rsq, twoh, a, b, c, d);
         a = sseAnd(select, a);
         b = sseAnd(select, b);
         c = sseAnd(select, c);
         d = sseAnd(select, d);
-        SSEcosmoType qix = SSEcosmoType(CONVERT_TO_COSMO_TYPE m.xx)*rx
-          + SSEcosmoType(CONVERT_TO_COSMO_TYPE m.xy)*ry
-          + SSEcosmoType(CONVERT_TO_COSMO_TYPE m.xz)*rz;
-        SSEcosmoType qiy = SSEcosmoType(CONVERT_TO_COSMO_TYPE m.xy)*rx
-          + SSEcosmoType(CONVERT_TO_COSMO_TYPE m.yy)*ry
-          + SSEcosmoType(CONVERT_TO_COSMO_TYPE m.yz)*rz;
-        SSEcosmoType qiz = SSEcosmoType(CONVERT_TO_COSMO_TYPE m.xz)*rx
-          + SSEcosmoType(CONVERT_TO_COSMO_TYPE m.yz)*ry
-          + SSEcosmoType(CONVERT_TO_COSMO_TYPE m.zz)*rz;
+        SSEcosmoType qix = qxx*rx + qxy*ry + qxz*rz;
+        SSEcosmoType qiy = qxy*rx + qyy*ry + qyz*rz;
+        SSEcosmoType qiz = qxz*rx + qyz*ry + qzz*rz;
         SSEcosmoType qir = COSMO_CONST(0.5)*(qix*rx + qiy*ry + qiz*rz);
-        SSEcosmoType tr = COSMO_CONST(0.5)*(CONVERT_TO_COSMO_TYPE m.xx
-			+ CONVERT_TO_COSMO_TYPE m.yy
-			+ CONVERT_TO_COSMO_TYPE m.zz);
-        SSEcosmoType qir3 = b*CONVERT_TO_COSMO_TYPE m.totalMass + d*qir - c*tr;
-        packedPotential[u] -= CONVERT_TO_COSMO_TYPE m.totalMass *a
-          + c * qir - b * tr;
+        SSEcosmoType qir3 = b*mTotal + d*qir - c*tr;
+        packedPotential[u] -= mTotal*a + c * qir - b * tr;
         accX[u] -= rx*qir3 - qix*c;
         accY[u] -= ry*qir3 - qiy*c;
         accZ[u] -= rz*qir3 - qiz*c;
-        SSEcosmoType idt2 = (packedMass[u] + CONVERT_TO_COSMO_TYPE m.totalMass)*b;
+        SSEcosmoType idt2 = (packedMass[u] + mTotal)*b;
 #endif
         idt2 = sseMax(idt2, packedDtGrav[u]);
         packedDtGrav[u] = idt2;
@@ -527,11 +540,12 @@ inline void termBatchSoA(const BucketNodeTerm *nodes,
     }
     for (int u=0; u<nv; ++u) {
       const int i = ib + u*SSE_VECTOR_WIDTH;
-      sseStore(s.ax + i, accX[u]);
-      sseStore(s.ay + i, accY[u]);
-      sseStore(s.az + i, accZ[u]);
-      sseStore(s.potential + i, packedPotential[u]);
-      sseStore(s.dtGrav + i, packedDtGrav[u]);
+      const int valid = std::min(SSE_VECTOR_WIDTH, s.n - i);
+      storeLanes(s.ax + i, accX[u], valid);
+      storeLanes(s.ay + i, accY[u], valid);
+      storeLanes(s.az + i, accZ[u], valid);
+      storeLanes(s.potential + i, packedPotential[u], valid);
+      storeLanes(s.dtGrav + i, packedDtGrav[u], valid);
     }
   }
 }
@@ -542,7 +556,7 @@ inline void termBatchSoA(const BucketNodeTerm *nodes,
 inline void flushTerms(BucketSoA &bs) {
   if (bs.nOrder == 0)
     return;
-  termBatchSoA(bs.nodes, bs.parts, bs.order, bs.nOrder, bs.soa, bs.soa.nPad);
+  termBatchSoA(bs.nodes, bs.parts, bs.order, bs.nOrder, bs.soa);
   bs.nNodes = bs.nParts = bs.nOrder = 0;
 }
 
@@ -761,7 +775,7 @@ inline int withBucketSoA(GravityParticle *particles,
   // Each sub-block starts on a 64-byte boundary, and the block itself is 64-byte aligned.
   const size_t nodeBytes = sizeof(BucketNodeTerm) * TERM_BATCH_MAX;
   const size_t partBytes = sizeof(BucketPartTerm) * TERM_BATCH_MAX;
-  const size_t soaBytes = sizeof(cosmoType) * FORCE_SOA_FIELDS * ActiveSoA::padded(n);
+  const size_t soaBytes = sizeof(cosmoType) * FORCE_SOA_FIELDS * n;
   const size_t ordBytes = sizeof(int) * TERM_BATCH_MAX;
   const size_t offParts = (nodeBytes + 63) & ~size_t(63);
   const size_t offSoa = (offParts + partBytes + 63) & ~size_t(63);

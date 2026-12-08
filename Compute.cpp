@@ -295,18 +295,18 @@ void GravityCompute::recvdParticles(ExternalGravityParticle *part,int num,int ch
   }
 
 #ifdef COSMO_EVENTS
-  double startTimer = CmiWallTimer();
+    double startTimer = CmiWallTimer();
 #endif
 #ifdef HPM_COUNTER
-  hpmStart(2,"particle force");
+    hpmStart(2,"particle force");
 #endif
-  // One staged pass over all num remote particles against reqnode.
-  computed = partBucketForceRange(part, num, reqnode, tp->myParticles, offset, activeRung);
+    // One staged pass over all num remote particles against reqnode.
+    computed = partBucketForceRange(part, num, reqnode, tp->myParticles, offset, activeRung);
 #ifdef HPM_COUNTER
-  hpmStop(2);
+    hpmStop(2);
 #endif
 #ifdef COSMO_EVENTS
-  traceUserBracketEvent(partForceUE, startTimer, CmiWallTimer());
+    traceUserBracketEvent(partForceUE, startTimer, CmiWallTimer());
 #endif
 #ifdef BENCHMARK_TIME_COMPUTE
   computeTimePart += CmiWallTimer() - startTime;
@@ -1309,30 +1309,30 @@ template<class type> int calcNodeForces(TreePiece *tp, int b, int activeRung,
   GenericTreeNode *req = tp->getBucket(b);
   // Stage the bucket once for the whole list, not once per source node.
   return withBucketSoA(particles, req, activeRung, [&](BucketSoA &bs) {
-    int computed = 0;
-    for(unsigned int i = 0; i < clist.length(); i++){
+  int computed = 0;
+  for(unsigned int i = 0; i < clist.length(); i++){
 
 #ifdef CHANGA_REFACTOR_WALKCHECK_INTERLIST
-      GenericTreeNode *node = clist[i].node;
-      tp->addToBucketChecklist(b, node->getKey());
-      tp->combineKeys(node->getKey(), b);
+    GenericTreeNode *node = clist[i].node;
+    tp->addToBucketChecklist(b, node->getKey());
+    tp->combineKeys(node->getKey(), b);
 
-      // don't try to compute with empty nodes or
-      if(node->getType() == Empty
-          || node->getType() == CachedEmpty){
-        continue;
-      }
-#endif
-      computed += nodeBucketForceNative(clist[i].node, req,
-          tp->decodeOffset(clist[i].offsetID), bs);
-#ifdef CHANGA_REFACTOR_PRINT_INTERACTIONS
-      if(b == TEST_BUCKET && tp->getIndex() == TEST_TP){
-        Vector3D<double> vec = tp->decodeOffset(clist[i].offsetID);
-        CkPrintf("[%d]: bucket %d with node %ld (%1.0f,%1.0f,%1.0f)\n", tp->thisIndex,  b, clist[i].node->getKey(), vec.x, vec.y, vec.z);
-      }
-#endif
+    // don't try to compute with empty nodes or
+    if(node->getType() == Empty
+        || node->getType() == CachedEmpty){
+      continue;
     }
-    return computed;
+#endif
+    computed +=  nodeBucketForceNative(clist[i].node, req,
+        tp->decodeOffset(clist[i].offsetID), bs);
+#ifdef CHANGA_REFACTOR_PRINT_INTERACTIONS
+    if(b == TEST_BUCKET && tp->getIndex() == TEST_TP){
+      Vector3D<double> vec = tp->decodeOffset(clist[i].offsetID);
+      CkPrintf("[%d]: bucket %d with node %ld (%1.0f,%1.0f,%1.0f)\n", tp->thisIndex,  b, clist[i].node->getKey(), vec.x, vec.y, vec.z);
+    }
+#endif
+  }
+  return computed;
   });
 }
 
@@ -1343,10 +1343,10 @@ template<class type> int calcParticleForces(TreePiece *tp, int b, int activeRung
   GenericTreeNode *req = tp->getBucket(b);
   // Stage the bucket once for the whole list, not once per particle.
   return withBucketSoA(particles, req, activeRung, [&](BucketSoA &bs) {
-    int computed = 0;
-    // for each bunch of particles in list
-    for(unsigned int i = 0; i < clist.length(); i++){
-      type &cli = clist[i];
+  int computed = 0;
+  // for each bunch of particles in list
+  for(unsigned int i = 0; i < clist.length(); i++){
+    type &cli = clist[i];
 
 #ifdef CHANGA_REFACTOR_WALKCHECK_INTERLIST
       NodeKey key = cli.key;
@@ -1354,20 +1354,20 @@ template<class type> int calcParticleForces(TreePiece *tp, int b, int activeRung
       tp->combineKeys(key, b);
 #endif
 
-      // for each particle in a bunch
-      for(int j = 0; j < cli.numParticles; j++){
-        computed += partBucketForceNative(&cli.particles[j], cli.offset, bs);
+    // for each particle in a bunch
+    for(int j = 0; j < cli.numParticles; j++){
+      computed +=  partBucketForceNative(&cli.particles[j], cli.offset, bs);
 
 #ifdef CHANGA_REFACTOR_PRINT_INTERACTIONS
-        if(b == TEST_BUCKET && tp->getIndex() == TEST_TP){
-          Vector3D<double> &vec = cli.offset;
-          CkPrintf("[%d]: bucket %d with remote part %ld (%1.0f,%1.0f,%1.0f)\n",
-            tp->thisIndex, b, cli.key, vec.x, vec.y, vec.z);
-        }
-#endif
+      if(b == TEST_BUCKET && tp->getIndex() == TEST_TP){
+        Vector3D<double> &vec = cli.offset;
+        CkPrintf("[%d]: bucket %d with remote part %ld (%1.0f,%1.0f,%1.0f)\n",
+          tp->thisIndex, b, cli.key, vec.x, vec.y, vec.z);
       }
+#endif
     }
-    return computed;
+  }
+  return computed;
   });
 }
 

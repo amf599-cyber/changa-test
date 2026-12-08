@@ -4,14 +4,15 @@
 
 Requirement: `configure.ac` reads the upstream `../utility/structures` directory, which sits beside `changa/` in the ChaNGa source tree. This repo does not include it, matching the pristine fork. It is only needed to build and test, not to run on a cluster. Test builds need a `utility/` tree next to `changa/`, for example copied from an upstream checkout.
 
-No extra files are needed. `config.guess` and `config.sub` are not used: `configure.ac` avoids the macros that require them.
+No extra files are needed beyond the autotools inputs in this repo.
 
 | `--enable-arch` | Target flags | Lanes (double / float) |
 |---|---|---|
-| `auto` (default) | ARM target: `neon`; x86 host with AVX-512F/DQ: `avx512`; x86 host with AVX: `avx`; otherwise error | host-dependent |
+| `auto` (default) | ARM target: `neon`; x86 host with AVX-512F/DQ: `avx512`; x86 host with AVX2: `avx2`; x86 host with AVX: `avx`; otherwise error | host-dependent |
 | `native` | x86: `-march=native -mprefer-vector-width=512`; non-x86 target: resolves to `neon` | widest the host supports |
 | `avx512` | `-march=native -mavx512f -mavx512dq -mprefer-vector-width=512` | 8 / 16 |
-| `avx` | `-march=native -mno-avx512f` | 4 / 8 |
+| `avx2` | `-march=native -mno-avx512f -mavx2` | 4 / 8 |
+| `avx` | `-march=native -mno-avx512f -mno-avx2 -mavx` (AVX only, no AVX2) | 4 / 8 |
 | `sse2` | `-march=native -mno-avx` | 2 / 4 |
 | `neon` | AArch64 `-march=armv8-a`; ARMv7 `-march=armv7-a -mfpu=neon` | AArch64 2 / 4; ARMv7 no double SIMD, 4 float |
 
@@ -19,9 +20,14 @@ No extra files are needed. `config.guess` and `config.sub` are not used: `config
 
 - `auto` probes for C++17 `std::experimental::simd` (with `-std=c++17`), then
   picks the best available path in this order: `neon` on an ARM target; `avx512`
-  on an x86 host with AVX-512F and AVX-512DQ; `avx` on an x86 host with AVX.
-  If none applies, configure stops with a message naming the missing feature.
-  SSE2 is never picked automatically; request it with `--enable-arch=sse2`.
+  on an x86 host with AVX-512F and AVX-512DQ; `avx2` on an x86 host with AVX2;
+  `avx` on an x86 host with AVX. If none applies, configure stops with a message
+  naming the missing feature.
+- Explicit modes never silently downgrade. An explicit x86 mode the build host
+  CPU cannot run, such as `avx512` on a CPU without AVX-512F/DQ, stops configure
+  with an error that names the missing requirement. `none` and other unknown
+  names are also errors.
+- SSE2 is never picked automatically; request it with `--enable-arch=sse2`.
   Float is never chosen automatically.
 - The target family comes from the compiler's predefined macros, so cross
   builds are classified by their target, not the host.
@@ -31,10 +37,6 @@ No extra files are needed. `config.guess` and `config.sub` are not used: `config
   deprecated `--enable-sse2` and `--enable-avx` flags were removed. Older
   releases hold that code for anyone who needs it. An unknown `--enable-arch`
   value, including the removed `legacy-*` names, is an error.
-- Explicit modes never silently downgrade. An explicit mode the host or
-  compiler cannot support, such as `avx512` on a host without AVX-512F, stops
-  configure with an error that names the missing requirement. `none` and other
-  unknown names are also errors.
 - `--enable-float` adds `-DCOSMO_FLOAT`. Opt-in only.
 - Regeneration is automatic. Editing `configure.ac` reruns autoconf and
   autoheader, editing `configure` reruns `config.status --recheck`, and
